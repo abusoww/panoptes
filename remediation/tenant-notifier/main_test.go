@@ -387,3 +387,33 @@ func TestWatchFileRetriesAfterFailedLoad(t *testing.T) {
 	<-done
 	t.Fatal("watchFile did not retry loading tenants after initial parse error")
 }
+
+func TestHandleWebhookDeliversAfterCallerDisconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	received := 0
+	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received++
+		cancel()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer telegram.Close()
+
+	origAPI, origToken := telegramAPI, botToken
+	telegramAPI = telegram.URL + "/bot%s/sendMessage"
+	botToken = "test-token"
+	defer func() { telegramAPI, botToken = origAPI, origToken }()
+
+	mu.Lock()
+	tenants = map[string][]string{"acme": {"1", "2", "3"}}
+	mu.Unlock()
+
+	body := `{"status":"firing","alerts":[{"labels":{"tenant":"acme","alertname":"Test"}}]}`
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(body)).WithContext(ctx)
+	handleWebhook(httptest.NewRecorder(), req)
+
+	if received != 3 {
+		t.Fatalf("expected all 3 chats to be notified, got %d", received)
+	}
+}

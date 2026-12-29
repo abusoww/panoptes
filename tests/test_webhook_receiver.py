@@ -331,3 +331,54 @@ def test_webhook_concurrent_requests_respect_cooldown(mock_run):
     assert second.json()["results"][0]["status"] == "skipped"
     assert second.json()["results"][0]["reason"] == "cooldown active"
     mock_run.assert_called_once()
+
+
+def _service_alert(service, **labels):
+    return {
+        "status": "firing",
+        "labels": {
+            "alertname": "SystemdServiceFailed",
+            "instance": "node-exporter:9100",
+            "hostname": "panoptes-vps",
+            "name": service,
+            "remediation": "restart_service",
+            **labels,
+        },
+    }
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_targets_hostname_label(mock_run):
+    mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+    client.post("/webhook", json={"alerts": [_service_alert("nginx.service")]})
+    assert "target_host=panoptes-vps" in mock_run.call_args[0][0]
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_reports_failure_when_host_not_in_inventory(mock_run):
+    mock_run.return_value = MagicMock(
+        returncode=0, stdout="skipping: no hosts matched", stderr=""
+    )
+    response = client.post("/webhook", json=SAMPLE_ALERT_PAYLOAD)
+    assert response.json()["results"][0]["status"] == "failed"
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_restarts_each_failed_service(mock_run):
+    mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+    alerts = [
+        _service_alert("nginx.service"),
+        _service_alert("getty@tty1.service"),
+        _service_alert("nginx.service"),
+    ]
+    response = client.post("/webhook", json={"alerts": alerts})
+    statuses = [r["status"] for r in response.json()["results"]]
+    assert statuses == ["success", "success", "skipped"]
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_skips_tenant_alerts(mock_run):
+    alert = _service_alert("nginx.service", tenant="acme")
+    response = client.post("/webhook", json={"alerts": [alert]})
+    assert response.json()["results"][0]["status"] == "skipped"
+    mock_run.assert_not_called()

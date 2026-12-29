@@ -34,6 +34,8 @@ data:
         static_configs:
           - targets:
               - node-exporter:9100
+            labels:
+              hostname: panoptes-vps
 
       - job_name: alertmanager
         static_configs:
@@ -111,8 +113,9 @@ data:
             for: 5m
             labels:
               severity: critical
-              remediation: "Clean up disk space or expand volume. Check /var/log and /tmp for large files."
+              remediation: disk_cleanup
             annotations:
+              action: "Clean up disk space or expand volume. Check /var/log and /tmp for large files."
               summary: "Critical disk space on {{ $labels.instance }}"
               description: "Disk usage on {{ $labels.instance }} mountpoint {{ $labels.mountpoint }} is above 90%. Current value: {{ $value }}%."
               runbook_url: "https://wiki.panoptes.local/runbooks/disk-space-critical"

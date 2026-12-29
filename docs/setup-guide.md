@@ -858,6 +858,26 @@ curl http://localhost:3100/loki/api/v1/labels
 # - Loki is not ready (check http://localhost:3100/ready)
 ```
 
+### Enabling Auto-Remediation
+
+Playbooks run on the host over SSH. Until a key is configured, remediation attempts fail and appear as `failed` in `/history`.
+
+1. The host needs an SSH server, Python 3, and a user with passwordless `sudo`.
+2. Create a dedicated key without a passphrase and add its public half to that user's `~/.ssh/authorized_keys`.
+3. Set these in `.env`, then run `docker compose up -d --build webhook-receiver`:
+
+```bash
+REMEDIATION_SSH_KEY=/absolute/path/to/private_key
+REMEDIATION_SSH_USER=panoptes
+REMEDIATION_SSH_HOST=host.docker.internal
+```
+
+The key gives the receiver root access to the host, and the webhook has no authentication, so port 5001 is only published on localhost. Keep it that way. `disk_cleanup` runs `docker system prune -af`, which removes stopped containers and unused images.
+
+The inventory host name must match the `hostname` label in `configs/prometheus/prometheus.yml` (`panoptes-vps` by default).
+
+`SystemdServiceFailed` needs node-exporter to reach the host's D-Bus socket. If `node_systemd_unit_state` is missing on Ubuntu or Debian, AppArmor may be blocking it; adding `security_opt: ["apparmor:unconfined"]` to the `node-exporter` service allows it.
+
 ### Webhook Receiver Not Triggering Remediation
 
 **Symptom**: Alerts with `remediation` labels fire but no playbook runs.

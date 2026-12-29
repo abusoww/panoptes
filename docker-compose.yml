@@ -31,10 +31,13 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /:/rootfs:ro
+      - /run/dbus:/var/run/dbus:ro
     command:
       - --path.procfs=/host/proc
       - --path.sysfs=/host/sys
       - --path.rootfs=/rootfs
+      - --collector.systemd
+      - --collector.systemd.unit-include=.+\.service
       - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
     ports:
       - "9100:9100"
@@ -182,9 +185,16 @@ services:
     build: ./remediation/webhook-receiver
     container_name: webhook-receiver
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     volumes:
       - ./remediation/ansible:/app/ansible:ro
+      - ${REMEDIATION_SSH_KEY:-/dev/null}:/run/secrets/remediation_ssh_key:ro
+    environment:
+      - ANSIBLE_CONFIG=/app/ansible/ansible.cfg
+      - REMEDIATION_SSH_HOST=${REMEDIATION_SSH_HOST:-host.docker.internal}
+      - REMEDIATION_SSH_USER=${REMEDIATION_SSH_USER:-panoptes}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - alertmanager
     mem_limit: 128m
