@@ -1,5 +1,7 @@
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -202,3 +204,130 @@ def test_webhook_empty_alerts():
     assert response.status_code == 200
     data = response.json()
     assert data["results"] == []
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_skips_resolved_alert(mock_run):
+    payload = {
+        "status": "resolved",
+        "alerts": [
+            {
+                "status": "resolved",
+                "labels": {
+                    "alertname": "DiskSpaceCritical",
+                    "instance": "panoptes-vps:9100",
+                    "remediation": "disk_cleanup",
+                },
+            }
+        ],
+    }
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["results"][0]["status"] == "skipped"
+    assert "resolved" in data["results"][0]["reason"]
+    mock_run.assert_not_called()
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_restart_service_uses_systemd_name_label(mock_run):
+    mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+
+    payload = {
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "SystemdServiceFailed",
+                    "instance": "panoptes-vps:9100",
+                    "job": "node-exporter",
+                    "name": "nginx.service",
+                    "remediation": "restart_service",
+                },
+            }
+        ],
+    }
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    assert response.json()["results"][0]["status"] == "success"
+
+    cmd = mock_run.call_args[0][0]
+    assert "service_name=nginx.service" in cmd
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_invalid_input_skips_without_crashing_batch(mock_run):
+    mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+
+    payload = {
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "BadHost",
+                    "instance": "bad;host:9100",
+                    "remediation": "disk_cleanup",
+                },
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "DiskSpaceCritical",
+                    "instance": "panoptes-vps:9100",
+                    "remediation": "disk_cleanup",
+                },
+            },
+        ],
+    }
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert len(results) == 2
+    assert results[0]["status"] == "skipped"
+    assert "Invalid input" in results[0]["reason"]
+    assert results[1]["status"] == "success"
+    mock_run.assert_called_once()
+
+
+def test_webhook_invalid_json_returns_400():
+    response = client.post(
+        "/webhook",
+        content="not json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 400
+
+
+@patch("receiver.subprocess.run")
+def test_webhook_concurrent_requests_respect_cooldown(mock_run):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_run(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+        return MagicMock(returncode=0, stdout="ok", stderr="")
+
+    mock_run.side_effect = slow_run
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.post, "/webhook", json=SAMPLE_ALERT_PAYLOAD)
+        assert started.wait(timeout=5)
+
+        second = client.post("/webhook", json=SAMPLE_ALERT_PAYLOAD)
+        health = client.get("/health")
+        release.set()
+        first_resp = first.result(timeout=5)
+
+    assert health.status_code == 200
+    assert first_resp.status_code == 200
+    assert first_resp.json()["results"][0]["status"] == "success"
+    assert second.status_code == 200
+    assert second.json()["results"][0]["status"] == "skipped"
+    assert second.json()["results"][0]["reason"] == "cooldown active"
+    mock_run.assert_called_once()

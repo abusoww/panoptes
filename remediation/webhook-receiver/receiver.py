@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import re
@@ -48,7 +49,7 @@ _history_lock = threading.Lock()
 
 
 def validate_input(value: str) -> str:
-    if not re.match(r"^[a-zA-Z0-9_.:-]+$", value):
+    if not value or value.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value):
         raise ValueError(f"Invalid input: {value}")
     return value
 
@@ -67,6 +68,17 @@ def set_cooldown(host: str, remediation: str) -> None:
     key = f"{host}:{remediation}"
     with _cooldowns_lock:
         cooldowns[key] = datetime.now(timezone.utc)
+
+
+def try_acquire_cooldown(host: str, remediation: str) -> bool:
+    key = f"{host}:{remediation}"
+    now = datetime.now(timezone.utc)
+    with _cooldowns_lock:
+        started = cooldowns.get(key)
+        if started is not None and now - started < COOLDOWN_DURATION:
+            return False
+        cooldowns[key] = now
+        return True
 
 
 def run_playbook(playbook: str, target_host: str, extra_vars: dict | None = None) -> dict:
@@ -104,6 +116,13 @@ def run_playbook(playbook: str, target_host: str, extra_vars: dict | None = None
             "stdout": "",
             "stderr": "Playbook execution timed out after 300 seconds",
         }
+    except FileNotFoundError:
+        logger.error("ansible-playbook binary not found")
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": "ansible-playbook binary not found",
+        }
 
 
 def add_history(entry: dict) -> None:
@@ -115,8 +134,20 @@ def add_history(entry: dict) -> None:
 
 @app.post("/webhook")
 async def webhook(request: Request):
-    payload = await request.json()
-    alerts = payload.get("alerts", [])
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "invalid json"})
+
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"error": "invalid payload"})
+
+    alerts = payload.get("alerts")
+    if alerts is None:
+        alerts = []
+    if not isinstance(alerts, list):
+        return JSONResponse(status_code=400, content={"error": "invalid payload"})
+
     results = []
 
     for alert in alerts:
@@ -126,7 +157,21 @@ async def webhook(request: Request):
         instance = labels.get("instance", "localhost")
         target_host = instance.split(":")[0]
         alert_name = labels.get("alertname", "unknown")
-        service_name = labels.get("service_name", labels.get("job", "unknown"))
+        service_name = (
+            labels.get("service_name")
+            or labels.get("name")
+            or labels.get("job")
+            or "unknown"
+        )
+        status = alert.get("status", payload.get("status", "firing"))
+
+        if status != "firing":
+            results.append({
+                "alert": alert_name,
+                "status": "skipped",
+                "reason": f"alert status is {status}",
+            })
+            continue
 
         if not remediation:
             logger.warning("No remediation label for alert: %s", alert_name)
@@ -146,7 +191,24 @@ async def webhook(request: Request):
             })
             continue
 
-        if is_in_cooldown(target_host, remediation):
+        extra_vars = {}
+        if remediation == "restart_service":
+            extra_vars["service_name"] = service_name
+
+        try:
+            validate_input(target_host)
+            for v in extra_vars.values():
+                validate_input(v)
+        except ValueError as exc:
+            logger.warning("Skipping alert %s: %s", alert_name, exc)
+            results.append({
+                "alert": alert_name,
+                "status": "skipped",
+                "reason": str(exc),
+            })
+            continue
+
+        if not try_acquire_cooldown(target_host, remediation):
             logger.info("Cooldown active for %s on %s", remediation, target_host)
             results.append({
                 "alert": alert_name,
@@ -157,12 +219,9 @@ async def webhook(request: Request):
 
         logger.info("Executing %s for alert %s on %s", remediation, alert_name, target_host)
 
-        extra_vars = {}
-        if remediation == "restart_service":
-            extra_vars["service_name"] = service_name
-
-        playbook_result = run_playbook(PLAYBOOK_MAP[remediation], target_host, extra_vars)
-        set_cooldown(target_host, remediation)
+        playbook_result = await asyncio.to_thread(
+            run_playbook, PLAYBOOK_MAP[remediation], target_host, extra_vars
+        )
 
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
