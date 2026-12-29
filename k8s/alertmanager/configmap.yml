@@ -21,15 +21,16 @@ data:
       repeat_interval: 4h
       receiver: tenant-notifier
       routes:
-        - match:
-            severity: critical
-          receiver: tenant-notifier
-          repeat_interval: 1h
         - match_re:
             remediation: '.+'
           receiver: webhook-remediation
           group_wait: 10s
           continue: true
+        - match:
+            severity: critical
+          receiver: tenant-notifier
+          repeat_interval: 1h
+        - receiver: tenant-notifier
 
     receivers:
       - name: tenant-notifier
