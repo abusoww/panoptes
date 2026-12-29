@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTempKeys(t *testing.T, content string) string {
@@ -261,4 +265,125 @@ func TestHandleWebhookInvalidJSON(t *testing.T) {
 	if w.Code != 400 {
 		t.Fatalf("expected 400 for invalid json, got %d", w.Code)
 	}
+}
+
+func TestHandleWebhookEmptyAlertsReturnsEmptyArray(t *testing.T) {
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{"status":"firing","alerts":[]}`))
+	w := httptest.NewRecorder()
+	handleWebhook(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "null") {
+		t.Fatalf("expected empty JSON array, got %s", w.Body.String())
+	}
+}
+
+func TestHandleReloadFailureReturns500(t *testing.T) {
+	keysFilePath = writeTempKeys(t, "tenants: [invalid")
+	req := httptest.NewRequest("POST", "/reload", nil)
+	w := httptest.NewRecorder()
+	handleReload(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on invalid keys file, got %d", w.Code)
+	}
+}
+
+func TestFormatMessageTruncatesLongText(t *testing.T) {
+	a := alert{
+		Labels:      map[string]string{"severity": "critical", "alertname": "VerboseAlert"},
+		Annotations: map[string]string{"description": strings.Repeat("x", 5000)},
+	}
+	msg := formatMessage(a, "firing")
+	if len([]rune(msg)) != maxTelegramMessageLen {
+		t.Fatalf("expected length %d, got %d", maxTelegramMessageLen, len([]rune(msg)))
+	}
+	if !strings.HasSuffix(msg, "...") {
+		t.Fatalf("expected truncated message to end with '...'")
+	}
+}
+
+func TestSendTelegramDoesNotLeakTokenInLogs(t *testing.T) {
+	deadServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadServer.URL
+	deadServer.Close()
+
+	origAPI := telegramAPI
+	origToken := botToken
+	origLogger := slog.Default()
+	telegramAPI = deadURL + "/bot%s/sendMessage"
+	botToken = "123456:SUPER_SECRET_BOT_TOKEN"
+
+	var logBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer func() {
+		telegramAPI = origAPI
+		botToken = origToken
+		slog.SetDefault(origLogger)
+	}()
+
+	ok := sendTelegram(context.Background(), "-100123", "test alert")
+	if ok {
+		t.Fatal("expected sendTelegram to fail against closed server")
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "failed to send telegram message") {
+		t.Fatalf("expected error log entry, got: %q", logged)
+	}
+	if strings.Contains(logged, botToken) {
+		t.Fatalf("bot token leaked in logs: %s", logged)
+	}
+}
+
+func TestWatchFileRetriesAfterFailedLoad(t *testing.T) {
+	path := writeTempKeys(t, "tenants: [broken")
+	keysFilePath = path
+
+	mu.Lock()
+	tenants = make(map[string][]string)
+	defaultChatIDs = nil
+	mu.Unlock()
+
+	origInterval := reloadInterval
+	reloadInterval = 15 * time.Millisecond
+	defer func() { reloadInterval = origInterval }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchFile(ctx, time.Time{})
+		close(done)
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Preserve the exact same mtime to prove a failed parse did not advance lastMtime.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validYAML := "tenants:\n  - name: recovered\n    key: pnpt_rec_1\n    telegram_chat_ids:\n      - \"-100777\"\n"
+	if err := os.WriteFile(path, []byte(validYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		ids := getChatIDs("recovered")
+		if len(ids) == 1 && ids[0] == "-100777" {
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cancel()
+	<-done
+	t.Fatal("watchFile did not retry loading tenants after initial parse error")
 }

@@ -2,16 +2,27 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	maxTelegramMessageLen = 4096
+	maxWebhookBodyBytes   = 1 << 20
 )
 
 type tenantEntry struct {
@@ -54,20 +65,19 @@ var (
 	mu             sync.RWMutex
 	tenants        = make(map[string][]string)
 	defaultChatIDs []string
-	lastMtime      time.Time
 )
 
-func loadTenants() {
+func loadTenants() error {
 	data, err := os.ReadFile(keysFilePath)
 	if err != nil {
 		slog.Error("failed to read keys file", "path", keysFilePath, "error", err)
-		return
+		return err
 	}
 
 	var kf keysFile
 	if err := yaml.Unmarshal(data, &kf); err != nil {
 		slog.Error("failed to parse keys file", "error", err)
-		return
+		return err
 	}
 
 	newTenants := make(map[string][]string)
@@ -94,6 +104,7 @@ func loadTenants() {
 	mu.Unlock()
 
 	slog.Info("loaded tenants", "count", len(newTenants))
+	return nil
 }
 
 func getChatIDs(tenant string) []string {
@@ -141,59 +152,108 @@ func formatMessage(a alert, status string) string {
 	if description != "" {
 		fmt.Fprintf(&b, "\n%s", description)
 	}
-	return b.String()
+	msg := b.String()
+	if runes := []rune(msg); len(runes) > maxTelegramMessageLen {
+		return string(runes[:maxTelegramMessageLen-3]) + "..."
+	}
+	return msg
 }
 
-func sendTelegram(chatID, message string) bool {
+func sanitizeError(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := err.Error()
+	if botToken != "" {
+		msg = strings.ReplaceAll(msg, botToken, "[REDACTED]")
+	}
+	return msg
+}
+
+func sendTelegram(ctx context.Context, chatID, message string) bool {
 	if botToken == "" || chatID == "" {
 		slog.Warn("missing bot token or chat_id, skipping")
 		return false
 	}
 
-	body, _ := json.Marshal(map[string]string{
+	body, err := json.Marshal(map[string]string{
 		"chat_id": chatID,
 		"text":    message,
 	})
-
-	url := fmt.Sprintf(telegramAPI, botToken)
-	resp, err := httpClient.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		slog.Error("failed to send telegram message", "chat_id", chatID, "error", err)
+		slog.Error("failed to marshal telegram payload", "chat_id", chatID, "error", err)
 		return false
 	}
-	defer resp.Body.Close()
+
+	endpoint := fmt.Sprintf(telegramAPI, botToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		slog.Error("failed to build telegram request", "chat_id", chatID, "error", sanitizeError(err))
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		slog.Error("failed to send telegram message", "chat_id", chatID, "error", sanitizeError(err))
+		return false
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusOK {
 		return true
 	}
-	slog.Error("telegram API error", "status", resp.StatusCode, "chat_id", chatID)
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	slog.Error("telegram API error", "status", resp.StatusCode, "chat_id", chatID, "body", strings.TrimSpace(string(respBody)))
 	return false
 }
 
-func watchFile() {
+func watchFile(ctx context.Context, initialMtime time.Time) {
+	lastMtime := initialMtime
 	ticker := time.NewTicker(reloadInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		info, err := os.Stat(keysFilePath)
-		if err != nil {
-			continue
-		}
-		if !info.ModTime().Equal(lastMtime) {
-			lastMtime = info.ModTime()
-			loadTenants()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			info, err := os.Stat(keysFilePath)
+			if err != nil {
+				continue
+			}
+			mtime := info.ModTime()
+			if !mtime.Equal(lastMtime) {
+				if err := loadTenants(); err == nil {
+					lastMtime = mtime
+				}
+			}
 		}
 	}
 }
 
 func handleWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes)
 	var payload alertPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, `{"error":"invalid json"}`, http.StatusBadRequest)
+		w.Header().Set("Content-Type", "application/json")
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			json.NewEncoder(w).Encode(map[string]string{"error": "request body too large"})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid json"})
 		return
 	}
 
-	var results []webhookResult
+	results := make([]webhookResult, 0, len(payload.Alerts))
 	for _, a := range payload.Alerts {
 		tenant := a.Labels["tenant"]
 		alertname := a.Labels["alertname"]
@@ -210,7 +270,7 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 		sentTo := 0
 		for _, chatID := range chatIDs {
-			if sendTelegram(chatID, message) {
+			if sendTelegram(r.Context(), chatID, message) {
 				sentTo++
 			}
 		}
@@ -234,7 +294,12 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleReload(w http.ResponseWriter, r *http.Request) {
-	loadTenants()
+	if err := loadTenants(); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": "failed to reload keys file"})
+		return
+	}
 
 	mu.RLock()
 	count := len(tenants)
@@ -256,22 +321,53 @@ func main() {
 	}
 	botToken = os.Getenv("TELEGRAM_BOT_TOKEN")
 
-	loadTenants()
-
-	if info, err := os.Stat(keysFilePath); err == nil {
-		lastMtime = info.ModTime()
+	var initialMtime time.Time
+	if err := loadTenants(); err == nil {
+		if info, err := os.Stat(keysFilePath); err == nil {
+			initialMtime = info.ModTime()
+		}
 	}
 
-	go watchFile()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go watchFile(ctx, initialMtime)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook", handleWebhook)
 	mux.HandleFunc("POST /reload", handleReload)
 	mux.HandleFunc("GET /health", handleHealth)
 
-	slog.Info("starting tenant-notifier", "port", 5002)
-	if err := http.ListenAndServe(":5002", mux); err != nil {
-		slog.Error("server failed", "error", err)
-		os.Exit(1)
+	srv := &http.Server{
+		Addr:              ":5002",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("starting tenant-notifier", "port", 5002)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			slog.Error("server failed", "error", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		slog.Info("shutting down tenant-notifier")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Error("graceful shutdown failed", "error", err)
+		}
 	}
 }
