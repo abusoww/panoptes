@@ -49,7 +49,7 @@ _history_lock = threading.Lock()
 
 
 def validate_input(value: str) -> str:
-    if not value or value.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value):
+    if not value or value.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9_.:@-]+", value):
         raise ValueError(f"Invalid input: {value}")
     return value
 
@@ -104,6 +104,19 @@ def run_playbook(playbook: str, target_host: str, extra_vars: dict | None = None
             text=True,
             timeout=300,
         )
+        # ansible-playbook exits 0 when the target is missing from the inventory.
+        if result.returncode == 0 and "no hosts matched" in result.stdout:
+            logger.error("Host %s is not in the Ansible inventory", target_host)
+            return {
+                "returncode": -1,
+                "stdout": result.stdout,
+                "stderr": f"Host {target_host} is not in the Ansible inventory",
+            }
+        if result.returncode != 0:
+            logger.error(
+                "Playbook %s failed with code %s: %s",
+                playbook, result.returncode, (result.stdout + result.stderr)[-2000:],
+            )
         return {
             "returncode": result.returncode,
             "stdout": result.stdout,
@@ -155,7 +168,8 @@ async def webhook(request: Request):
         annotations = alert.get("annotations", {})
         remediation = labels.get("remediation", annotations.get("remediation", ""))
         instance = labels.get("instance", "localhost")
-        target_host = instance.split(":")[0]
+        # "instance" is the scrape address (e.g. a container name), so prefer the real hostname.
+        target_host = labels.get("hostname") or instance.split(":")[0]
         alert_name = labels.get("alertname", "unknown")
         service_name = (
             labels.get("service_name")
@@ -182,6 +196,15 @@ async def webhook(request: Request):
             })
             continue
 
+        # Remote agents choose their own hostname, which could collide with one of ours.
+        if labels.get("tenant"):
+            results.append({
+                "alert": alert_name,
+                "status": "skipped",
+                "reason": "tenant alerts are not remediated",
+            })
+            continue
+
         if remediation not in PLAYBOOK_MAP:
             logger.warning("Unknown remediation: %s", remediation)
             results.append({
@@ -192,8 +215,10 @@ async def webhook(request: Request):
             continue
 
         extra_vars = {}
+        cooldown_action = remediation
         if remediation == "restart_service":
             extra_vars["service_name"] = service_name
+            cooldown_action = f"{remediation}:{service_name}"
 
         try:
             validate_input(target_host)
@@ -208,8 +233,8 @@ async def webhook(request: Request):
             })
             continue
 
-        if not try_acquire_cooldown(target_host, remediation):
-            logger.info("Cooldown active for %s on %s", remediation, target_host)
+        if not try_acquire_cooldown(target_host, cooldown_action):
+            logger.info("Cooldown active for %s on %s", cooldown_action, target_host)
             results.append({
                 "alert": alert_name,
                 "status": "skipped",

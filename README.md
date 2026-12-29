@@ -354,11 +354,14 @@ extracts the remediation type and target host
     |
     v
 Ansible playbook executes on the target host
-(with a 30-minute cooldown per host/action pair)
+(over SSH, with a 30-minute cooldown per host/action pair,
+or per host/service for service restarts)
     |
     v
 Remediation result is logged and stored in history
 ```
+
+Remediation stays off until you configure an SSH key; see [Enabling Auto-Remediation](docs/setup-guide.md#enabling-auto-remediation). Alerts from remote tenants (with a `tenant` label) are never remediated.
 
 ### Available Remediation Actions
 
