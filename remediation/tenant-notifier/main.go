@@ -253,6 +253,9 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Finish delivering to every chat even if the caller disconnects midway.
+	sendCtx := context.WithoutCancel(r.Context())
+
 	results := make([]webhookResult, 0, len(payload.Alerts))
 	for _, a := range payload.Alerts {
 		tenant := a.Labels["tenant"]
@@ -270,7 +273,7 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 		sentTo := 0
 		for _, chatID := range chatIDs {
-			if sendTelegram(r.Context(), chatID, message) {
+			if sendTelegram(sendCtx, chatID, message) {
 				sentTo++
 			}
 		}
